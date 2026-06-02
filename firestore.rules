@@ -1,0 +1,79 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() { return request.auth != null; }
+    function isOwner(userId) { return request.auth.uid == userId; }
+    function isManager() { return request.auth.token.role == 'manager'; }
+    function isRenter() { return request.auth.token.role == 'renter'; }
+
+    // Users — any signed-in user can read profiles
+    // Create: owner sets initial fields including role
+    // Update: owner may edit profile fields but CANNOT change role after creation
+    //   (role escalation via Firestore would let a renter call setUserRole and get manager claims)
+    match /users/{userId} {
+      allow read: if isSignedIn();
+      allow create: if isOwner(userId)
+        && request.resource.data.role in ['renter', 'manager'];
+      allow update: if isOwner(userId)
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.uid == resource.data.uid;
+    }
+
+    // Properties — public read, manager-only write (own listings only)
+    match /properties/{propertyId} {
+      allow read: if true;
+      allow create: if isManager();
+      allow update, delete: if isManager()
+        && resource.data.managerId == request.auth.uid;
+
+      match /photos/{photoId} {
+        allow read: if true;
+        allow write: if isManager()
+          && get(/databases/$(database)/documents/properties/$(propertyId))
+             .data.managerId == request.auth.uid;
+      }
+    }
+
+    // Saved properties — renter owns their saves
+    match /savedProperties/{savedId} {
+      allow read, write: if isSignedIn()
+        && isOwner(resource.data.userId);
+      allow create: if isRenter()
+        && request.resource.data.userId == request.auth.uid;
+    }
+
+    // Applications — renter creates; both parties read their own
+    match /applications/{applicationId} {
+      allow create: if isRenter();
+      allow read: if isSignedIn()
+        && (resource.data.renterId == request.auth.uid
+            || resource.data.managerId == request.auth.uid);
+      allow update: if isSignedIn()
+        && (resource.data.managerId == request.auth.uid
+            || (resource.data.renterId == request.auth.uid
+                && request.resource.data.status == 'withdrawn'));
+    }
+
+    // Messages — only parties on the linked application may create or read
+    match /messages/{messageId} {
+      allow create: if isSignedIn()
+        && exists(/databases/$(database)/documents/applications/$(request.resource.data.applicationId))
+        && (get(/databases/$(database)/documents/applications/$(request.resource.data.applicationId))
+            .data.renterId == request.auth.uid
+         || get(/databases/$(database)/documents/applications/$(request.resource.data.applicationId))
+            .data.managerId == request.auth.uid)
+        && request.resource.data.senderId == request.auth.uid;
+      allow read: if isSignedIn()
+        && exists(/databases/$(database)/documents/applications/$(resource.data.applicationId))
+        && (get(/databases/$(database)/documents/applications/$(resource.data.applicationId))
+            .data.renterId == request.auth.uid
+         || get(/databases/$(database)/documents/applications/$(resource.data.applicationId))
+            .data.managerId == request.auth.uid);
+    }
+
+    // Mail — server-write only via Cloud Functions admin SDK
+    match /mail/{mailId} {
+      allow read, write: if false;
+    }
+  }
+}
